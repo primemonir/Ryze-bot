@@ -22,6 +22,7 @@ import json
 import uuid
 import re
 import sqlite3
+import hashlib
 import threading
 from datetime import datetime, timezone, timedelta
 import requests
@@ -204,8 +205,20 @@ def keep_alive_worker():
 
 # ================= DATABASE (MULTI-USER SESSIONS) =================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.environ.get("DATA_DIR", "").strip() or ("/data" if os.path.isdir("/data") else BASE_DIR)
+# Persistence resolution (Railway deploys wipe the container filesystem):
+# 1) RAILWAY_VOLUME_MOUNT_PATH - injected by Railway when a Volume is attached
+#    to the service; this is the only local path that survives a redeploy.
+# 2) DATA_DIR env (set it to the volume mount path, e.g. /data).
+# 3) /data if present, else the app dir (both EPHEMERAL without a volume -
+#    sessions then survive only via the GitHub Gist cloud sync below).
+RAILWAY_VOLUME_MOUNT_PATH = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+DATA_DIR = (
+    RAILWAY_VOLUME_MOUNT_PATH
+    or os.environ.get("DATA_DIR", "").strip()
+    or ("/data" if os.path.isdir("/data") else BASE_DIR)
+)
 os.makedirs(DATA_DIR, exist_ok=True)
+ON_PERSISTENT_VOLUME = bool(RAILWAY_VOLUME_MOUNT_PATH) and os.path.abspath(DATA_DIR) == os.path.abspath(RAILWAY_VOLUME_MOUNT_PATH)
 DB_FILE = os.path.join(DATA_DIR, "ryze_users.db")
 BACKUP_FILE = os.path.join(DATA_DIR, "users_backup.json")
 
@@ -220,22 +233,45 @@ def checkpoint_db():
     except Exception:
         pass
 
-def load_backup_users():
+def _atomic_write_text(path, text):
+    """Write via temp file + os.replace so a crash mid-write can never
+    leave a half-written (corrupt) backup behind."""
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+
+def _load_backup_file():
     if os.path.exists(BACKUP_FILE):
         try:
             with open(BACKUP_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
         except Exception:
             pass
     return {}
 
+def load_backup_users():
+    # BACKUP_FILE holds either the legacy flat {user_id: user} map or a
+    # full cloud snapshot {"users": {...}, ...}; accept both.
+    data = _load_backup_file()
+    users = data.get("users")
+    if isinstance(users, dict):
+        return users
+    return data
+
 def save_backup_user(user_id, u_data):
     try:
         with db_lock:
-            data = load_backup_users()
-            data[str(user_id)] = u_data
-            with open(BACKUP_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            data = _load_backup_file()
+            if isinstance(data.get("users"), dict):
+                data["users"][str(user_id)] = u_data
+            else:
+                data[str(user_id)] = u_data
+            _atomic_write_text(BACKUP_FILE, json.dumps(data, indent=2, ensure_ascii=False))
     except Exception:
         pass
 
@@ -1261,31 +1297,205 @@ cloud_push_state_lock = threading.Lock()
 cloud_push_running = False
 cloud_push_pending = False
 
-def cloud_pull_database():
-    """Pulls latest JSON snapshot from GitHub Gist and restores SQLite database."""
-    if not GITHUB_TOKEN or not GIST_ID:
-        print(f"[Storage] Using persistent local database at {DB_FILE}")
-        return
+GIST_DESCRIPTION = "Prime Ryze Bot Cloud Database Store (Persistent)"
+_gist_id_cache = GIST_ID
 
-    print("[CloudDB] Syncing database from remote Cloud Gist...")
-    headers = {
+# Every table that exists in the DB must be in the snapshot, so a redeploy
+# restores ALL user data, not just login sessions.
+SNAPSHOT_TABLES = (
+    "users", "sim_accounts", "bot_settings", "access_whitelist",
+    "required_channels", "daily_claim_records", "expired_session_alerts",
+    "cached_spin_rules",
+)
+# Periodic safety-net backup (in addition to backup-on-change): even if a
+# change path forgets to trigger a backup, the snapshot is at most this old.
+try:
+    CLOUD_BACKUP_INTERVAL_SECONDS = max(60, int(os.environ.get("CLOUD_BACKUP_INTERVAL_SECONDS", "900") or 900))
+except Exception:
+    CLOUD_BACKUP_INTERVAL_SECONDS = 900
+_cloud_backup_failures = 0
+_cloud_backup_last_success = None
+_periodic_backup_started = False
+
+def _snapshot_checksum(data):
+    body = {k: v for k, v in data.items() if k != "checksum_sha256"}
+    canonical = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+def _validate_snapshot(data):
+    """Return (ok, reason). Old snapshots without a checksum are accepted;
+    a present-but-wrong checksum means corruption/tampering -> reject."""
+    if not isinstance(data, dict):
+        return False, "snapshot is not a JSON object"
+    if "users" in data and not isinstance(data["users"], dict):
+        return False, "users is not an object"
+    if "bot_settings" in data and not isinstance(data["bot_settings"], dict):
+        return False, "bot_settings is not an object"
+    for table in SNAPSHOT_TABLES:
+        if table in ("users", "bot_settings"):
+            continue
+        if table in data and not isinstance(data[table], list):
+            return False, f"{table} is not a list"
+    checksum = data.get("checksum_sha256")
+    if checksum:
+        if checksum != _snapshot_checksum(data):
+            return False, "checksum mismatch (snapshot corrupt or tampered)"
+    return True, ""
+
+def _expected_row_counts(data):
+    counts = {}
+    for table in SNAPSHOT_TABLES:
+        value = data.get(table)
+        if isinstance(value, (dict, list)):
+            counts[table] = len(value)
+    # Whitelist restore dedupes by user_id/username, so count distinct keys.
+    wl = data.get("access_whitelist") or []
+    if isinstance(wl, list):
+        keys = set()
+        for w in wl:
+            if isinstance(w, dict):
+                keys.add(("uid", w["user_id"]) if w.get("user_id")
+                         else ("uname", str(w.get("username") or "").lower()))
+        counts["access_whitelist"] = len([k for k in keys if k[1]])
+    return counts
+
+def _verify_restored_db(cursor, data):
+    """Integrity check inside the restore transaction, before commit.
+    Returns a list of problems (empty = safe to commit)."""
+    problems = []
+    try:
+        row = cursor.execute("PRAGMA integrity_check").fetchone()
+        if not row or row[0] != "ok":
+            problems.append(f"integrity_check={row[0] if row else 'no result'}")
+    except Exception as e:
+        problems.append(f"integrity_check error: {e}")
+    for table, expected in _expected_row_counts(data).items():
+        if expected == 0:
+            continue
+        try:
+            actual = cursor.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        except Exception as e:
+            problems.append(f"{table} count error: {e}")
+            continue
+        if actual < expected:
+            problems.append(f"{table}: restored {actual} rows, snapshot had {expected}")
+    return problems
+
+def _gist_headers():
+    return {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json"
     }
-    url = f"https://api.github.com/gists/{GIST_ID}"
+
+def resolve_gist_id(create=False):
+    """Return the cloud-backup Gist id.
+
+    Uses GIST_ID env when set. Otherwise, when only GITHUB_TOKEN is set,
+    finds the existing backup Gist on the account (by description/file name)
+    so a redeploy reuses it instead of orphaning the sessions, and creates a
+    secret Gist on first use when create=True. The token needs the `gist`
+    scope. Returns "" when cloud backup is not configured/available.
+    """
+    global _gist_id_cache
+    if _gist_id_cache:
+        return _gist_id_cache
+    if not GITHUB_TOKEN:
+        return ""
     try:
-        r = requests.get(url, headers=headers, timeout=12)
+        r = requests.get("https://api.github.com/gists?per_page=100",
+                         headers=_gist_headers(), timeout=12)
+        if r.status_code == 200:
+            for g in r.json():
+                files = g.get("files") or {}
+                if g.get("description") == GIST_DESCRIPTION or "ryze_cloud_db.json" in files:
+                    _gist_id_cache = g.get("id", "")
+                    if _gist_id_cache:
+                        print(f"[CloudDB] Reusing existing backup Gist {_gist_id_cache} "
+                              f"(set GIST_ID={_gist_id_cache} in Railway to skip discovery).")
+                        return _gist_id_cache
+        elif r.status_code in (401, 403):
+            print(f"[CloudDB] Gist discovery rejected (HTTP {r.status_code}) - "
+                  "check GITHUB_TOKEN has the 'gist' scope.")
+            return ""
+    except Exception as e:
+        print(f"[CloudDB] Gist discovery error: {e}.")
+        return ""
+    if create:
+        try:
+            body = {
+                "description": GIST_DESCRIPTION,
+                "public": False,
+                "files": {"ryze_cloud_db.json": {"content": "{}"}}
+            }
+            r = requests.post("https://api.github.com/gists", json=body,
+                              headers=_gist_headers(), timeout=12)
+            if r.status_code == 201:
+                _gist_id_cache = r.json().get("id", "")
+                print(f"[CloudDB] Created secret backup Gist {_gist_id_cache} - "
+                      f"set GIST_ID={_gist_id_cache} in Railway variables.")
+                return _gist_id_cache
+            print(f"[CloudDB] Gist create returned HTTP {r.status_code} - "
+                  "check GITHUB_TOKEN has the 'gist' scope.")
+        except Exception as e:
+            print(f"[CloudDB] Gist create error: {e}.")
+    return ""
+
+def log_persistence_status():
+    gist_on = bool(GITHUB_TOKEN)
+    print(f"[Storage] DATA_DIR={DATA_DIR} volume={'yes' if ON_PERSISTENT_VOLUME else 'no'} "
+          f"gist_backup={'configured' if gist_on else 'off'}")
+    if not ON_PERSISTENT_VOLUME and not gist_on:
+        print("[Storage] ⚠️ EPHEMERAL STORAGE: no Railway Volume and no GITHUB_TOKEN - "
+              "every redeploy will wipe all user login sessions. Attach a Railway "
+              "Volume mounted at /data and/or set GITHUB_TOKEN (gist scope).")
+
+def cloud_pull_database():
+    """Pulls latest JSON snapshot from GitHub Gist and restores SQLite database."""
+    log_persistence_status()
+    gist_id = resolve_gist_id(create=False)
+    if not gist_id:
+        # No cloud backup: if the DB is empty but a full local snapshot
+        # survived (e.g. volume kept, DB file lost), restore from it.
+        local = _load_backup_file()
+        if local.get("users"):
+            try:
+                with db_lock:
+                    conn = get_db()
+                    existing = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                    conn.close()
+                if existing == 0 and _restore_data_into_db(local):
+                    print(f"[Storage] Restored {len(local['users'])} users from local snapshot {BACKUP_FILE}.")
+                    return
+            except Exception as e:
+                print(f"[Storage] Local snapshot restore failed: {e}.")
+        print(f"[Storage] Using local database at {DB_FILE}")
+        return
+
+    print("[CloudDB] Syncing database from remote Cloud Gist...")
+    url = f"https://api.github.com/gists/{gist_id}"
+    try:
+        r = requests.get(url, headers=_gist_headers(), timeout=12)
         if r.status_code == 200:
             gist_data = r.json()
             files = gist_data.get("files", {})
             file_obj = files.get("ryze_cloud_db.json") or (list(files.values())[0] if files else None)
             if file_obj and "content" in file_obj:
                 raw_content = file_obj["content"]
+                if file_obj.get("truncated") and file_obj.get("raw_url"):
+                    # Gist API truncates files >1MB; fetch the full snapshot.
+                    raw_r = requests.get(file_obj["raw_url"], headers=_gist_headers(), timeout=20)
+                    if raw_r.status_code == 200:
+                        raw_content = raw_r.text
                 data = json.loads(raw_content)
-                _restore_data_into_db(data)
+                if not data.get("users") and not data.get("sim_accounts"):
+                    print("[CloudDB] Backup Gist is empty - keeping local database as-is.")
+                    return
+                if not _restore_data_into_db(data):
+                    print("[CloudDB] ❌ Cloud snapshot REJECTED by integrity check - "
+                          "keeping local database as-is.")
+                    return
                 try:
-                    with open(BACKUP_FILE, "w", encoding="utf-8") as f:
-                        f.write(raw_content)
+                    _atomic_write_text(BACKUP_FILE, raw_content)
                 except Exception:
                     pass
                 print(f"[CloudDB] ✅ Successfully restored from Cloud Gist! ({len(data.get('users', {}))} users)")
@@ -1295,11 +1505,25 @@ def cloud_pull_database():
         print(f"[CloudDB] Cloud pull network error: {e}.")
 
 def _restore_data_into_db(data):
-    if not isinstance(data, dict):
-        return
+    """Merge a snapshot into the DB. Returns True only if the snapshot
+    validated and the restored DB passed integrity checks; on any failure
+    nothing is committed (rollback) and False is returned."""
+    ok, reason = _validate_snapshot(data)
+    if not ok:
+        print(f"[CloudDB] ❌ Snapshot validation failed: {reason}.")
+        return False
     with db_lock:
         conn = get_db()
         c = conn.cursor()
+        try:
+            return _restore_data_into_db_inner(conn, c, data)
+        except Exception as e:
+            conn.rollback()
+            conn.close()
+            print(f"[CloudDB] ❌ Restore failed, rolled back: {e}.")
+            return False
+
+def _restore_data_into_db_inner(conn, c, data):
 
         # Restore users
         users_map = data.get("users", {})
@@ -1449,10 +1673,51 @@ def _restore_data_into_db(data):
                     c.execute("INSERT INTO access_whitelist (user_id, username, added_by, added_at) VALUES (?, ?, ?, ?)",
                               (0, w_uname.lower(), w.get("added_by", ADMIN_ID), w.get("added_at")))
 
+        # Restore required channels / claim records / expired alerts (v2.3+ snapshots)
+        for ch in data.get("required_channels", []):
+            if ch.get("chat_id"):
+                c.execute("INSERT OR REPLACE INTO required_channels (chat_id, title, added_at) VALUES (?, ?, ?)",
+                          (ch["chat_id"], ch.get("title"), ch.get("added_at")))
+        for rec in data.get("daily_claim_records", []):
+            if rec.get("msisdn") and rec.get("claim_date"):
+                c.execute("""INSERT OR REPLACE INTO daily_claim_records
+                             (msisdn, claim_date, claimed_at, coins_gained, last_balance)
+                             VALUES (?, ?, ?, ?, ?)""",
+                          (rec["msisdn"], rec["claim_date"], rec.get("claimed_at"),
+                           rec.get("coins_gained", 0), rec.get("last_balance", 0)))
+        for al in data.get("expired_session_alerts", []):
+            if al.get("user_id") and al.get("msisdn"):
+                c.execute("INSERT OR IGNORE INTO expired_session_alerts (user_id, msisdn) VALUES (?, ?)",
+                          (al["user_id"], al["msisdn"]))
+        for rule in data.get("cached_spin_rules", []):
+            if rule.get("msisdn") and rule.get("rule_name"):
+                c.execute("""INSERT OR REPLACE INTO cached_spin_rules
+                             (msisdn, rule_name, template_id, rule_id, offer_id, org_id,
+                              type_code, reward_type, quad_res, last_session_id,
+                              last_activity_id, updated_at)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                          (rule["msisdn"], rule["rule_name"], rule.get("template_id"),
+                           rule.get("rule_id"), rule.get("offer_id"), rule.get("org_id"),
+                           rule.get("type_code", 2), rule.get("reward_type", 3),
+                           rule.get("quad_res", 6), rule.get("last_session_id"),
+                           rule.get("last_activity_id"), rule.get("updated_at")))
+
+        problems = _verify_restored_db(c, data)
+        if problems:
+            conn.rollback()
+            conn.close()
+            print("[CloudDB] ❌ Restore integrity check FAILED, rolled back: "
+                  + "; ".join(problems))
+            return False
         conn.commit()
         conn.close()
+        print("[CloudDB] Restore integrity check passed "
+              f"({sum(_expected_row_counts(data).values())} rows across "
+              f"{len(_expected_row_counts(data))} tables).")
+        return True
 
 def _do_cloud_push_once():
+    global _cloud_backup_failures, _cloud_backup_last_success
     with db_lock:
         conn = get_db()
         c = conn.cursor()
@@ -1464,48 +1729,79 @@ def _do_cloud_push_once():
         all_settings = {r[0]: r[1] for r in c.fetchall()}
         c.execute("SELECT * FROM access_whitelist")
         all_whitelist = [dict(r) for r in c.fetchall()]
+        c.execute("SELECT * FROM required_channels")
+        all_channels = [dict(r) for r in c.fetchall()]
+        c.execute("SELECT * FROM daily_claim_records")
+        all_claim_records = [dict(r) for r in c.fetchall()]
+        c.execute("SELECT * FROM expired_session_alerts")
+        all_expired_alerts = [dict(r) for r in c.fetchall()]
+        c.execute("SELECT * FROM cached_spin_rules")
+        all_spin_rules = [dict(r) for r in c.fetchall()]
         conn.close()
 
     payload_data = {
-        "version": "2.2.0",
+        "version": "2.4.0",
         "updated_at": datetime.now(BST).strftime("%Y-%m-%d %I:%M:%S %p BST"),
+        "snapshot_tables": list(SNAPSHOT_TABLES),
         "users": {str(u["user_id"]): u for u in all_users},
         "sim_accounts": all_sims,
         "bot_settings": all_settings,
-        "access_whitelist": all_whitelist
+        "access_whitelist": all_whitelist,
+        "required_channels": all_channels,
+        "daily_claim_records": all_claim_records,
+        "expired_session_alerts": all_expired_alerts,
+        "cached_spin_rules": all_spin_rules
     }
+    payload_data["row_counts"] = _expected_row_counts(payload_data)
+    payload_data["checksum_sha256"] = _snapshot_checksum(payload_data)
     json_str = json.dumps(payload_data, indent=2, ensure_ascii=False)
 
     try:
-        with open(BACKUP_FILE, "w", encoding="utf-8") as f:
-            f.write(json_str)
-    except Exception:
-        pass
+        _atomic_write_text(BACKUP_FILE, json_str)
+    except Exception as e:
+        _cloud_backup_failures += 1
+        print(f"[CloudDB] ❌ Local snapshot write FAILED "
+              f"(consecutive_failures={_cloud_backup_failures}): {e}")
+        return False
 
-    headers = {
-        "Authorization": f"Bearer {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github+json"
-    }
+    if not GITHUB_TOKEN:
+        _cloud_backup_failures = 0
+        _cloud_backup_last_success = payload_data["updated_at"]
+        print("[CloudDB] Local snapshot saved (no GITHUB_TOKEN - cloud backup off, "
+              "sessions survive only on the Railway Volume).")
+        return True
+    gist_id = resolve_gist_id(create=True)
+    if not gist_id:
+        _cloud_backup_failures += 1
+        print(f"[CloudDB] ❌ Backup FAILED (consecutive_failures={_cloud_backup_failures}): "
+              "no backup Gist available - snapshot kept only in local backup file.")
+        return False
     body = {
-        "description": "Prime Ryze Bot Cloud Database Store (Persistent)",
+        "description": GIST_DESCRIPTION,
         "files": {
             "ryze_cloud_db.json": {
                 "content": json_str
             }
         }
     }
-    url = f"https://api.github.com/gists/{GIST_ID}"
-    r = requests.patch(url, json=body, headers=headers, timeout=12)
+    url = f"https://api.github.com/gists/{gist_id}"
+    r = requests.patch(url, json=body, headers=_gist_headers(), timeout=12)
     if r.status_code == 200:
-        print("[CloudDB] ✅ Successfully pushed database to GitHub Gist.")
-    else:
-        print(f"[CloudDB] Warning: GitHub Gist push returned HTTP {r.status_code}.")
+        _cloud_backup_failures = 0
+        _cloud_backup_last_success = payload_data["updated_at"]
+        print(f"[CloudDB] ✅ Successfully pushed database to GitHub Gist "
+              f"({sum(payload_data['row_counts'].values())} rows, "
+              f"{len(SNAPSHOT_TABLES)} tables).")
+        return True
+    _cloud_backup_failures += 1
+    print(f"[CloudDB] ❌ Backup FAILED (consecutive_failures={_cloud_backup_failures}): "
+          f"GitHub Gist push returned HTTP {r.status_code}. "
+          f"Last successful backup: {_cloud_backup_last_success or 'never'}.")
+    return False
 
 def cloud_push_database_worker():
     """Exports SQLite DB to Cloud Gist in background thread, coalescing concurrent writes."""
     global cloud_push_running, cloud_push_pending
-    if not GITHUB_TOKEN or not GIST_ID:
-        return
     with cloud_push_state_lock:
         cloud_push_pending = True
         if cloud_push_running:
@@ -1529,10 +1825,35 @@ def cloud_push_database_worker():
         print("[CloudDB] Cloud push worker error:", e)
 
 def trigger_cloud_backup_async():
-    """Fire-and-forget background push to Cloud Gist."""
-    if not GITHUB_TOKEN or not GIST_ID:
-        return
+    """Fire-and-forget background snapshot (local file always, Gist when
+    GITHUB_TOKEN is configured)."""
     threading.Thread(target=cloud_push_database_worker, daemon=True).start()
+
+def _periodic_cloud_backup_worker(interval=None, max_runs=None):
+    """Safety-net backup on a timer, so the snapshot is never older than
+    CLOUD_BACKUP_INTERVAL_SECONDS even if a change path forgets to trigger
+    one. Failures are logged by _do_cloud_push_once with a consecutive
+    failure count; the loop itself never dies."""
+    interval = CLOUD_BACKUP_INTERVAL_SECONDS if interval is None else interval
+    runs = 0
+    while max_runs is None or runs < max_runs:
+        time.sleep(interval)
+        runs += 1
+        try:
+            trigger_cloud_backup_async()
+        except Exception as e:
+            print(f"[CloudDB] ❌ Periodic backup trigger failed: {e}.")
+
+def start_periodic_cloud_backup():
+    global _periodic_backup_started
+    if _periodic_backup_started:
+        return None
+    _periodic_backup_started = True
+    thread = threading.Thread(target=_periodic_cloud_backup_worker, daemon=True)
+    thread.start()
+    print(f"[CloudDB] Periodic backup every {CLOUD_BACKUP_INTERVAL_SECONDS}s "
+          f"(cloud={'on' if GITHUB_TOKEN else 'off - local snapshot only'}).")
+    return thread
 
 init_db()
 cloud_pull_database()
@@ -6043,6 +6364,10 @@ if __name__ == "__main__":
     # 3b. Start 2-Hour Proactive Session Keep-Alive & Rolling Refresh Daemon
     t_session = threading.Thread(target=ryze_session_keepalive_daemon, daemon=True)
     t_session.start()
+
+    # 3c. Periodic persistence backup (local snapshot + Gist safety net)
+    start_periodic_cloud_backup()
+    trigger_cloud_backup_async()
     
     # 4. Set bot slash commands in Telegram menu
     try:
@@ -6074,6 +6399,11 @@ if __name__ == "__main__":
                 bot.stop_polling()
             except Exception:
                 pass
+            try:
+                print("[CloudDB] Final backup before shutdown...")
+                _do_cloud_push_once()
+            except Exception as e:
+                print(f"[CloudDB] ❌ Final backup failed: {e}.")
             checkpoint_db()
 
     signal.signal(signal.SIGTERM, _handle_shutdown)
